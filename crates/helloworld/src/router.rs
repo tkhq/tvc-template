@@ -1,6 +1,6 @@
 //! Router for the Hello World REST server
 use crate::handlers::{
-    btc_price, check_ip, download, echo, health, hello_world, quorum_key_decrypt,
+    btc_price, check_ip, download, echo, egress, health, hello_world, quorum_key_decrypt,
     quorum_key_encrypt, random_app_proof, time, turnkey_sign_transaction,
 };
 use axum::{
@@ -22,6 +22,7 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/btc_price", get(btc_price))
         .route("/download", get(download))
         .route("/check_ip", get(check_ip))
+        .route("/egress", post(egress))
         .route("/random_app_proof", get(random_app_proof))
         .route("/quorum_key/encrypt", post(quorum_key_encrypt))
         .route("/quorum_key/decrypt", post(quorum_key_decrypt))
@@ -350,6 +351,68 @@ mod tests {
         assert_eq!(response.status(), 200);
         let body = body_string(response.into_body()).await;
         assert_eq!(body, r#"{"foo":"bar"}"#);
+    }
+
+    #[tokio::test]
+    async fn egress_relays_upstream_response() {
+        use axum::{
+            http::{HeaderMap, HeaderValue, Request},
+            routing::patch,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/upstream", listener.local_addr().unwrap());
+        let upstream = Router::new().route(
+            "/upstream",
+            patch(|headers: HeaderMap, body: String| async move {
+                let values = headers
+                    .get_all("x-request-header")
+                    .iter()
+                    .map(|value| value.to_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(values, ["first", "second"]);
+                assert_eq!(body, "hello upstream");
+
+                let mut headers = HeaderMap::new();
+                headers.append("x-response-header", HeaderValue::from_static("first"));
+                headers.append("x-response-header", HeaderValue::from_static("second"));
+
+                (StatusCode::IM_A_TEAPOT, headers, body)
+            }),
+        );
+        let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let response = router_with_generated_keys()
+            .oneshot(
+                Request::post("/egress")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "method": "PATCH",
+                            "url": url,
+                            "headers": [["x-request-header", "first"], ["x-request-header", "second"]],
+                            "body": "hello upstream",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        upstream.abort();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response.into_body()).await;
+        let response = serde_json::from_str::<serde_json::Value>(&body).unwrap();
+        assert_eq!(response["status"], 418);
+        let headers =
+            serde_json::from_value::<Vec<(String, String)>>(response["headers"].clone()).unwrap();
+        let values = headers
+            .iter()
+            .filter_map(|(name, value)| (name == "x-response-header").then_some(value))
+            .collect::<Vec<_>>();
+        assert_eq!(values, ["first", "second"]);
+        assert_eq!(response["body"], "hello upstream");
     }
 
     #[tokio::test]
